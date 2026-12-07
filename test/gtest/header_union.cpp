@@ -132,5 +132,91 @@ TEST_F(HeaderUnionMidend, PreserveValidityAndValues) {
     }
 }
 
+// Field writes to union members must not change validity (#5864). The literals are sized
+// (8w2): without the frontend's constant folding, `x = 2` would reach FlattenHeaderUnion as a
+// cast instead of a constant.
+const char *fieldWriteProgram = R"(
+    header H { bit<8> x; }
+    header_union U { H a; H b; H c; }
+    struct Headers { U[2] stack; }
+    control Exercise(in bit<8> v, out bool ok) {
+        Headers h;
+        apply {
+            h.stack[0].a.setInvalid();
+            h.stack[0].b.setInvalid();
+            h.stack[0].c.setInvalid();
+            h.stack[1].a.setInvalid();
+            h.stack[1].b.setInvalid();
+            h.stack[1].c.setInvalid();
+            h.stack[0].a.setValid();
+            if (h.stack[0].a.isValid()) { h.stack[0].a.x = 8w2; }
+            h.stack[0].b.x = 8w3;
+            h.stack[1].c.x = 8w4;
+            h.stack[1].a.x = v;
+            ok = h.stack[0].a.isValid() && !h.stack[0].b.isValid() &&
+                 !h.stack[0].c.isValid() && !h.stack[1].a.isValid() &&
+                 !h.stack[1].b.isValid() && !h.stack[1].c.isValid();
+            if (h.stack[0].a.isValid()) { ok = ok && h.stack[0].a.x == 8w2; }
+        }
+    }
+    control Test(in bit<8> v, out bool ok);
+    package Top(Test test);
+    Top(Exercise()) main;
+)";
+
+void lowerFieldWrites(bool loopsUnroll, ReferenceMap &refMap, TypeMap &typeMap,
+                      const IR::P4Program *&program, const IR::P4Program *&lowered) {
+    program = parseP4String(fieldWriteProgram);
+    ASSERT_NE(program, nullptr);
+    program = program->apply(TypeInference(&typeMap, false));
+    program = program->apply(TypeChecking(&refMap, &typeMap, true));
+    ASSERT_NE(program, nullptr);
+    ASSERT_EQ(errorCount(), 0U);
+    PassManager passes = {
+        new FlattenHeaderUnion(&refMap, &typeMap, loopsUnroll),
+        new TypeChecking(&refMap, &typeMap, true),
+    };
+    lowered = program->apply(passes);
+    ASSERT_NE(lowered, nullptr);
+    ASSERT_EQ(errorCount(), 0U);
+}
+
+// Without loop unrolling, the union stack is kept and its native operations already have
+// header union semantics, so the program must be left unchanged. The evaluator does not model
+// header union validity, so the structure is checked instead.
+TEST_F(HeaderUnionMidend, FieldWritesKeepValidityOfRetainedUnionStack) {
+    ReferenceMap refMap;
+    TypeMap typeMap;
+    const IR::P4Program *program = nullptr;
+    const IR::P4Program *lowered = nullptr;
+    ASSERT_NO_FATAL_FAILURE(lowerFieldWrites(false, refMap, typeMap, program, lowered));
+    EXPECT_TRUE(program->equiv(*lowered)) << lowered;
+}
+
+// With loop unrolling, the stack is flattened into independent headers, so the evaluator can
+// check the validity of each member after the writes.
+TEST_F(HeaderUnionMidend, FieldWritesKeepValidityOfFlattenedUnionStack) {
+    ReferenceMap refMap;
+    TypeMap typeMap;
+    const IR::P4Program *program = nullptr;
+    const IR::P4Program *lowered = nullptr;
+    ASSERT_NO_FATAL_FAILURE(lowerFieldWrites(true, refMap, typeMap, program, lowered));
+    const auto *control =
+        lowered->getDeclsByName("Exercise"_cs)->single()->checkedTo<IR::P4Control>();
+    const auto *v = control->getApplyParameters()->getParameter("v"_cs);
+    const auto *ok = control->getApplyParameters()->getParameter("ok"_cs);
+    ValueMap values;
+    values.set(v, new SymbolicInteger(new IR::Constant(IR::Type_Bits::get(8), 9)));
+    values.set(ok, new SymbolicBool());
+    for (const auto *local : control->controlLocals) {
+        executeUnionTest(local->checkedTo<IR::StatOrDecl>(), refMap, typeMap, values);
+    }
+    executeUnionTest(control->body, refMap, typeMap, values);
+    const auto *result = values.get(ok)->to<SymbolicBool>();
+    ASSERT_NE(result, nullptr);
+    ASSERT_TRUE(result->isKnown());
+    EXPECT_TRUE(result->value) << lowered;
+}
+
 }  // namespace
 }  // namespace P4::Test
